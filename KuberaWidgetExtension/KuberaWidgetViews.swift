@@ -27,13 +27,14 @@ struct MetricWidgetView: View {
                     monthFallback: cagrFallback(.secondary, from: dashboard.cagr),
                     trend: dashboard.netWorthTrend
                 )
+                .widgetURL(dashboard.assetsURL)
             case .investable, .assets:
                 VStack(alignment: .leading, spacing: 8) {
                     HeaderView(title: title, systemImage: icon)
                     Spacer(minLength: 0)
 
                     Text(value(from: dashboard))
-                        .font(.system(size: 27, weight: .bold, design: .rounded))
+                        .font(.system(size: 27, weight: .bold))
                         .monospacedDigit()
                         .minimumScaleFactor(0.72)
                         .lineLimit(1)
@@ -173,42 +174,49 @@ struct AssetSectionTableWidgetView: View {
 
     var body: some View {
         WidgetShell(entry: entry) { dashboard in
-            if family == .systemLarge {
-                let rowLimit = 9
+            let sectionCurrencyCode = dashboard.tableSection.totalCurrencyCode
+            let totalText = sectionCurrencyCode.map { KuberaFormat.currency(dashboard.tableSection.total, code: $0, compact: false) } ?? "Mixed"
 
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack(alignment: .firstTextBaseline) {
-                        HeaderView(title: dashboard.tableSection.name, systemImage: "tablecells")
-                        Spacer()
-                        Text(KuberaFormat.currency(dashboard.tableSection.total, code: dashboard.currencyCode))
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
+            Group {
+                if family == .systemLarge {
+                    let rowLimit = 9
 
-                    VStack(spacing: 6) {
-                        TableHeader(showMonth: true)
-                        ForEach(dashboard.tableSection.rows.prefix(rowLimit)) { row in
-                            AssetTableRow(row: row, currencyCode: dashboard.currencyCode, showMonth: true)
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(alignment: .firstTextBaseline) {
+                            HeaderView(title: dashboard.tableSection.name, systemImage: "tablecells")
+                            Spacer()
+                            Text(totalText)
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        VStack(spacing: 6) {
+                            TableHeader(showMonth: true)
+                            ForEach(dashboard.tableSection.rows.prefix(rowLimit)) { row in
+                                AssetTableRow(row: row, showMonth: true)
+                            }
+                        }
+
+                        if dashboard.tableSection.rows.count > rowLimit {
+                            Text("+\(dashboard.tableSection.rows.count - rowLimit) more")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
-
-                    if dashboard.tableSection.rows.count > rowLimit {
-                        Text("+\(dashboard.tableSection.rows.count - rowLimit) more")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                } else {
+                    FinanceCardView(
+                        title: dashboard.tableSection.name,
+                        refreshedAt: dashboard.fetchedAt,
+                        value: dashboard.tableSection.total,
+                        currencyCode: sectionCurrencyCode ?? dashboard.currencyCode,
+                        valueText: totalText,
+                        dayChange: sectionCurrencyCode == nil ? nil : dashboard.tableSection.dayChange,
+                        monthChange: sectionCurrencyCode == nil ? nil : dashboard.tableSection.monthChange,
+                        trend: sectionCurrencyCode == nil ? [] : dashboard.tableSection.trend
+                    )
                 }
-            } else {
-                FinanceCardView(
-                    title: dashboard.tableSection.name,
-                    refreshedAt: dashboard.fetchedAt,
-                    value: dashboard.tableSection.total,
-                    currencyCode: dashboard.currencyCode,
-                    dayChange: dashboard.tableSection.dayChange,
-                    monthChange: dashboard.tableSection.monthChange,
-                    trend: dashboard.tableSection.trend
-                )
             }
+            .widgetURL(dashboard.tableSectionURL)
         }
     }
 }
@@ -219,6 +227,7 @@ struct FinanceCardView: View {
     let refreshedAt: Date
     let value: Double
     let currencyCode: String
+    var valueText: String? = nil
     let dayChange: KuberaValueChange?
     let monthChange: KuberaValueChange?
     var dayFallback: FinanceFallbackMetric? = nil
@@ -229,7 +238,7 @@ struct FinanceCardView: View {
         VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 7) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: family == .systemSmall ? 17 : 19, weight: .bold, design: .rounded))
+                    .font(.system(size: family == .systemSmall ? 17 : 19, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
 
@@ -243,8 +252,8 @@ struct FinanceCardView: View {
                 .minimumScaleFactor(0.72)
             }
 
-            Text(KuberaFormat.currency(value, code: currencyCode, compact: false))
-                .font(.system(size: family == .systemSmall ? 27 : 34, weight: .bold, design: .rounded))
+            Text(valueText ?? KuberaFormat.currency(value, code: currencyCode, compact: false))
+                .font(.system(size: family == .systemSmall ? 27 : 34, weight: .bold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.58)
@@ -544,7 +553,7 @@ struct SummaryMetric: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Text(value.map { KuberaFormat.currency($0, code: currencyCode) } ?? "Pending")
-                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                .font(.system(size: 18, weight: .semibold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -579,7 +588,6 @@ struct TableHeader: View {
 
 struct AssetTableRow: View {
     let row: KuberaAssetRow
-    let currencyCode: String
     let showMonth: Bool
 
     var body: some View {
@@ -597,13 +605,13 @@ struct AssetTableRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(KuberaFormat.currency(row.value, code: currencyCode))
+            Text(KuberaFormat.currency(row.value, code: row.currencyCode, compact: false))
                 .font(.caption.monospacedDigit().weight(.semibold))
                 .frame(width: 78, alignment: .trailing)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
 
-            Text(row.dayChange.map { KuberaFormat.signedCurrency($0.amount, code: currencyCode) } ?? "...")
+            Text(row.dayChange.map { KuberaFormat.signedCurrency($0.amount, code: row.currencyCode, compact: false) } ?? "...")
                 .font(.caption2.monospacedDigit().weight(.medium))
                 .foregroundStyle((row.dayChange?.amount ?? 0) >= 0 ? .green : .red)
                 .frame(width: 62, alignment: .trailing)
@@ -611,7 +619,7 @@ struct AssetTableRow: View {
                 .minimumScaleFactor(0.7)
 
             if showMonth {
-                Text(row.monthChange.map { KuberaFormat.signedCurrency($0.amount, code: currencyCode) } ?? "...")
+                Text(row.monthChange.map { KuberaFormat.signedCurrency($0.amount, code: row.currencyCode, compact: false) } ?? "...")
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle((row.monthChange?.amount ?? 0) >= 0 ? .green : .red)
                     .frame(width: 62, alignment: .trailing)

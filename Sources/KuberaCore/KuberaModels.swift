@@ -159,6 +159,7 @@ public struct KuberaAsset: Codable, Equatable, Identifiable, Sendable {
     public var cost: MoneyValue?
     public var sectionName: String?
     public var sheetName: String?
+    public var sheetID: String?
     public var assetClass: String?
     public var category: String?
     public var liquidity: String?
@@ -173,6 +174,7 @@ public struct KuberaAsset: Codable, Equatable, Identifiable, Sendable {
         case cost
         case sectionName
         case sheetName
+        case sheetID = "sheetId"
         case assetClass
         case category
         case liquidity
@@ -188,6 +190,7 @@ public struct KuberaAsset: Codable, Equatable, Identifiable, Sendable {
         cost: MoneyValue? = nil,
         sectionName: String? = nil,
         sheetName: String? = nil,
+        sheetID: String? = nil,
         assetClass: String? = nil,
         category: String? = nil,
         liquidity: String? = nil,
@@ -201,6 +204,7 @@ public struct KuberaAsset: Codable, Equatable, Identifiable, Sendable {
         self.cost = cost
         self.sectionName = sectionName
         self.sheetName = sheetName
+        self.sheetID = sheetID
         self.assetClass = assetClass
         self.category = category
         self.liquidity = liquidity
@@ -217,6 +221,7 @@ public struct KuberaAsset: Codable, Equatable, Identifiable, Sendable {
         cost = try container.decodeIfPresent(MoneyValue.self, forKey: .cost)
         sectionName = try container.decodeIfPresent(String.self, forKey: .sectionName)
         sheetName = try container.decodeIfPresent(String.self, forKey: .sheetName)
+        sheetID = try container.decodeIfPresent(String.self, forKey: .sheetID)
         assetClass = try container.decodeIfPresent(String.self, forKey: .assetClass)
         category = try container.decodeIfPresent(String.self, forKey: .category)
         liquidity = try container.decodeIfPresent(String.self, forKey: .liquidity)
