@@ -96,6 +96,10 @@ public final class KuberaSettingsStore: @unchecked Sendable {
     }
 
     public func loadSettings() throws -> KuberaSettings? {
+        guard accessGroup != nil else {
+            return loadDefaultsSettings() ?? loadAppGroupDefaultsSettings()
+        }
+
         do {
             if let settings = try loadKeychainSettings(accessGroup: accessGroup) {
                 try? saveDefaultsSettings(settings)
@@ -162,13 +166,14 @@ public final class KuberaSettingsStore: @unchecked Sendable {
             throw KuberaSettingsStoreError.missingRequiredFields
         }
 
+        guard accessGroup != nil else {
+            try saveDefaultsSettings(settings)
+            return
+        }
+
         do {
             try saveKeychainSettings(settings, accessGroup: accessGroup)
-            if accessGroup == nil {
-                try saveDefaultsSettings(settings)
-            } else {
-                deleteDefaultsSettings()
-            }
+            deleteDefaultsSettings()
         } catch KuberaSettingsStoreError.keychainStatus(errSecMissingEntitlement) where accessGroup != nil {
             try saveKeychainSettings(settings, accessGroup: nil)
             try saveDefaultsSettings(settings)
@@ -178,10 +183,13 @@ public final class KuberaSettingsStore: @unchecked Sendable {
     }
 
     public func deleteSettings() throws {
-        try deleteKeychainSettings(accessGroup: accessGroup)
-        if accessGroup != nil {
-            try? deleteKeychainSettings(accessGroup: nil)
+        guard accessGroup != nil else {
+            deleteDefaultsSettings()
+            return
         }
+
+        try deleteKeychainSettings(accessGroup: accessGroup)
+        try? deleteKeychainSettings(accessGroup: nil)
         deleteDefaultsSettings()
     }
 

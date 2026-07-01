@@ -110,6 +110,7 @@ private extension KuberaWidgetState {
 
 extension KuberaDashboard {
     static let placeholder = KuberaDashboard(
+        portfolioID: "portfolio",
         portfolioName: "Kubera",
         currencyCode: "USD",
         fetchedAt: Date(),
@@ -127,12 +128,14 @@ extension KuberaDashboard {
         ],
         tableSection: KuberaAssetSection(
             name: "Investments",
+            sheetID: "sheet",
             rows: [
                 KuberaAssetRow(id: "1", name: "Index Fund", ticker: "VTI", value: 428_400, dayChange: KuberaValueChange(current: 428_400, baseline: 425_000, baselineDate: Date()), monthChange: nil),
                 KuberaAssetRow(id: "2", name: "Treasury Bills", ticker: nil, value: 128_000, dayChange: KuberaValueChange(current: 128_000, baseline: 128_000, baselineDate: Date()), monthChange: nil),
                 KuberaAssetRow(id: "3", name: "Cash", ticker: nil, value: 52_100, dayChange: KuberaValueChange(current: 52_100, baseline: 51_900, baselineDate: Date()), monthChange: nil)
             ],
             total: 608_500,
+            totalCurrencyCode: "USD",
             dayChange: KuberaValueChange(current: 608_500, baseline: 604_900, baselineDate: Date().addingTimeInterval(-86_400)),
             monthChange: KuberaValueChange(current: 608_500, baseline: 586_000, baselineDate: Date().addingTimeInterval(-30 * 86_400)),
             trend: [
