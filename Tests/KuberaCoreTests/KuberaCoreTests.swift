@@ -135,6 +135,15 @@ final class KuberaCoreTests: XCTestCase {
         XCTAssertEqual(KuberaPortfolioHistory.day(containing: evening, calendar: toronto), Date(timeIntervalSince1970: 1_798_416_000))
     }
 
+    func testHistoryDayIsGregorianWhateverTheDeviceCalendar() {
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = TimeZone(identifier: "Asia/Bangkok")!
+        // 2026-12-28 10:00 UTC, the same day in Bangkok.
+        let date = Date(timeIntervalSince1970: 1_798_452_000)
+
+        XCTAssertEqual(KuberaPortfolioHistory.day(containing: date, calendar: buddhist), Date(timeIntervalSince1970: 1_798_416_000))
+    }
+
     func testHistoryPointLookupStaysWithinTolerance() {
         let day = Date(timeIntervalSince1970: 1_798_416_000)
         let history = KuberaPortfolioHistory(points: [
@@ -318,6 +327,49 @@ final class KuberaCoreTests: XCTestCase {
         XCTAssertEqual(history.days, [day.addingTimeInterval(-30 * 86_400), day])
     }
 
+    func testSectionHistoryDoesNotCarryAValuePastAPointItCouldNotConvert() throws {
+        let day = sectionHistoryDay
+        func point(daysAgo: Double, _ value: Double, quantity: Double? = nil) -> KuberaItemHistoryPoint {
+            KuberaItemHistoryPoint(date: day.addingTimeInterval(-daysAgo * 86_400), value: value, quantity: quantity)
+        }
+        let assets = [
+            KuberaAsset(id: "a", name: "A", value: MoneyValue(amount: 500, currency: "USD"), quantity: 5, rate: KuberaAssetRate(currency: "USD")),
+            KuberaAsset(id: "b", name: "B", value: MoneyValue(amount: 100, currency: "USD"), quantity: 1, rate: KuberaAssetRate(currency: "USD")),
+            KuberaAsset(id: "cash", name: "Cash", value: MoneyValue(amount: 100, currency: "USD"), quantity: 100)
+        ]
+        let histories = [
+            // The cash position has no point two days back, so that day has no rate.
+            "a": KuberaItemHistory(currency: "CAD", points: [point(daysAgo: 30, 250), point(daysAgo: 2, 700)]),
+            "b": KuberaItemHistory(currency: "CAD", points: [point(daysAgo: 30, 125), point(daysAgo: 1, 140)]),
+            "cash": KuberaItemHistory(currency: "CAD", points: [point(daysAgo: 30, 125, quantity: 100), point(daysAgo: 1, 140, quantity: 100)])
+        ]
+
+        let history = try XCTUnwrap(KuberaSectionHistory(assets: Array(assets.prefix(2)), allAssets: assets, histories: histories, portfolioCurrency: "CAD"))
+
+        // The day before would need A's value from two days back, which could not be converted.
+        XCTAssertEqual(history.days, [day.addingTimeInterval(-30 * 86_400)])
+    }
+
+    func testSectionHistoryRejectsAReferenceReportedInAnotherCurrency() {
+        var (assets, histories) = sectionHistoryFixture()
+        histories["cash"]?.currency = "USD"
+        let stock = assets.filter { $0.id == "stock" }
+        assets.removeAll { $0.id == "home" }
+
+        XCTAssertNil(KuberaSectionHistory(assets: stock, allAssets: assets, histories: histories, portfolioCurrency: "CAD"))
+    }
+
+    func testItemHistoryTrimKeepsThePointLaterDaysCarryFrom() {
+        let day = sectionHistoryDay
+        func point(daysAgo: Double) -> KuberaItemHistoryPoint {
+            KuberaItemHistoryPoint(date: day.addingTimeInterval(-daysAgo * 86_400), value: daysAgo)
+        }
+        let history = KuberaItemHistory(currency: "CAD", points: [point(daysAgo: 90), point(daysAgo: 60), point(daysAgo: 10), point(daysAgo: 0)])
+
+        XCTAssertEqual(history.trimmed(from: day.addingTimeInterval(-45 * 86_400)).points.map(\.value), [60, 10, 0])
+        XCTAssertEqual(history.trimmed(from: day.addingTimeInterval(-120 * 86_400)), history)
+    }
+
     func testExchangeRateReferenceIsTheLargestHoldingWhoseQuantityIsItsAmount() {
         let assets = [
             KuberaAsset(id: "stock", name: "Stock", value: MoneyValue(amount: 900, currency: "USD"), quantity: 900, rate: KuberaAssetRate(currency: "USD")),
@@ -359,6 +411,205 @@ final class KuberaCoreTests: XCTestCase {
         XCTAssertEqual(section.trend[0].value, 300, accuracy: 0.0001)
         XCTAssertEqual(section.trend[1].value, 380, accuracy: 0.0001)
         XCTAssertEqual(section.trend[2].value, 400, accuracy: 0.0001)
+    }
+
+    // MARK: - Through the API client
+
+    private func dayString(daysAgo: Double) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: KuberaPortfolioHistory.day(containing: Date()).addingTimeInterval(-daysAgo * 86_400))
+    }
+
+    /// A service whose requests are answered from `routes` (path to JSON body); any other path gets a 404.
+    private func stubbedService(routes: [String: String], portfolioID: String = "p1") -> (service: KuberaPortfolioService, token: String, defaults: UserDefaults, suiteName: String) {
+        let token = "stub-\(UUID().uuidString)"
+        let suiteName = "KuberaStubbedServiceTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        KuberaStubProtocol.setRoutes(routes, for: token)
+        let credentials = KuberaCredentials(apiKey: token, secret: "secret", portfolioID: portfolioID)
+        let service = KuberaPortfolioService(
+            credentials: credentials,
+            apiClient: KuberaAPIClient(credentials: credentials, session: KuberaStubProtocol.session()),
+            defaults: defaults
+        )
+        return (service, token, defaults, suiteName)
+    }
+
+    private var brokerageRoutes: [String: String] {
+        [
+            "/api/v3/data/portfolio/p1": """
+            { "data": { "id": "p1", "name": "Main", "ticker": "CAD", "netWorth": 600, "assetTotal": 600, "debtTotal": 0, "investable": 600, "asset": [
+              { "id": "stock", "name": "Stock", "value": { "amount": 300, "currency": "USD" }, "quantity": 3, "rate": { "price": 100, "currency": "USD" }, "sectionName": "Brokerage" },
+              { "id": "cash", "name": "Cash", "value": { "amount": 100, "currency": "USD" }, "quantity": 100, "sectionName": "Brokerage" }
+            ] } }
+            """,
+            "/api/v3/data/portfolio/p1/history": """
+            { "data": { "portfolioDataPoints": [
+              { "date": "\(dayString(daysAgo: 30))", "value": 500, "investibleTotal": 500 },
+              { "date": "\(dayString(daysAgo: 1))", "value": 580, "investibleTotal": 580 },
+              { "date": "\(dayString(daysAgo: 0))", "value": 600, "investibleTotal": 600 }
+            ] } }
+            """,
+            "/api/v3/data/item/stock/history": """
+            { "data": { "itemCurrency": "CAD", "itemDataPoints": [
+              { "date": "\(dayString(daysAgo: 30))", "value": 250, "quantity": 2 },
+              { "date": "\(dayString(daysAgo: 1))", "value": 392, "quantity": 3 },
+              { "date": "\(dayString(daysAgo: 0))", "value": 450, "quantity": 3 }
+            ] } }
+            """,
+            "/api/v3/data/item/cash/history": """
+            { "data": { "itemCurrency": "CAD", "itemDataPoints": [
+              { "date": "\(dayString(daysAgo: 30))", "value": 125, "quantity": 100 },
+              { "date": "\(dayString(daysAgo: 1))", "value": 140, "quantity": 100 },
+              { "date": "\(dayString(daysAgo: 0))", "value": 150, "quantity": 100 }
+            ] } }
+            """
+        ]
+    }
+
+    func testDashboardFetchesHistoriesOnceAndThenReadsTheCache() async throws {
+        let (service, token, defaults, suiteName) = stubbedService(routes: brokerageRoutes)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let first = try await service.dashboard(sectionName: "Brokerage", includeSectionHistory: true)
+        let requestsAfterFirst = KuberaStubProtocol.requests(for: token)
+        let second = try await service.dashboard(sectionName: "Brokerage", includeSectionHistory: true)
+
+        XCTAssertEqual(first.oneDayNetWorthChange?.amount, 20)
+        XCTAssertEqual(first.oneMonthNetWorthChange?.amount, 100)
+        XCTAssertEqual(try XCTUnwrap(first.tableSection.dayChange).amount, 20, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(first.tableSection.monthChange).amount, 100, accuracy: 0.0001)
+        XCTAssertEqual(first.tableSection.trend.count, 3)
+        XCTAssertEqual(requestsAfterFirst.sorted(), brokerageRoutes.keys.sorted())
+        XCTAssertEqual(KuberaStubProtocol.requests(for: token), requestsAfterFirst)
+        // The trend's last point is stamped with the time of each call, so compare what the cache has to reproduce.
+        XCTAssertEqual(second.tableSection.rows, first.tableSection.rows)
+        XCTAssertEqual(second.tableSection.dayChange, first.tableSection.dayChange)
+        XCTAssertEqual(second.tableSection.trend.map(\.value), first.tableSection.trend.map(\.value))
+        XCTAssertEqual(second.fetchedAt, first.fetchedAt)
+    }
+
+    func testDashboardSkipsSectionHistoryUnlessAsked() async throws {
+        let (service, token, defaults, suiteName) = stubbedService(routes: brokerageRoutes)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dashboard = try await service.dashboard(sectionName: "Brokerage")
+
+        XCTAssertNil(dashboard.tableSection.dayChange)
+        XCTAssertFalse(KuberaStubProtocol.requests(for: token).contains { $0.contains("/item/") })
+    }
+
+    func testSectionFallsBackWhenOneItemHistoryFails() async throws {
+        var routes = brokerageRoutes
+        routes["/api/v3/data/item/stock/history"] = nil
+        let (service, _, defaults, suiteName) = stubbedService(routes: routes)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dashboard = try await service.dashboard(sectionName: "Brokerage", includeSectionHistory: true)
+
+        // Net worth still has its own series; the section has only the snapshot just recorded, which is no baseline yet.
+        XCTAssertEqual(dashboard.oneDayNetWorthChange?.amount, 20)
+        XCTAssertNil(dashboard.tableSection.dayChange)
+        XCTAssertNil(dashboard.tableSection.monthChange)
+        XCTAssertEqual(dashboard.tableSection.trend.count, 1)
+    }
+
+    func testSectionHistoryIsNotRequestedWithoutAnExchangeRateReference() async throws {
+        var routes = brokerageRoutes
+        routes["/api/v3/data/portfolio/p1"] = """
+        { "data": { "id": "p1", "name": "Main", "ticker": "CAD", "netWorth": 450, "assetTotal": 450, "debtTotal": 0, "asset": [
+          { "id": "stock", "name": "Stock", "value": { "amount": 300, "currency": "USD" }, "quantity": 3, "rate": { "price": 100, "currency": "USD" }, "sectionName": "Brokerage" }
+        ] } }
+        """
+        let (service, token, defaults, suiteName) = stubbedService(routes: routes)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dashboard = try await service.dashboard(sectionName: "Brokerage", includeSectionHistory: true)
+
+        XCTAssertNil(dashboard.tableSection.dayChange)
+        XCTAssertFalse(KuberaStubProtocol.requests(for: token).contains { $0.contains("/item/") })
+    }
+
+    func testSparseAssetKeepsItsValueFromBeforeTheHistoryWindow() async throws {
+        let routes = [
+            "/api/v3/data/portfolio/p1": """
+            { "data": { "id": "p1", "name": "Main", "ticker": "CAD", "netWorth": 600, "assetTotal": 600, "debtTotal": 0, "asset": [
+              { "id": "home", "name": "Home", "value": { "amount": 500, "currency": "CAD" }, "quantity": 500, "sectionName": "Property" },
+              { "id": "reserve", "name": "Reserve", "value": { "amount": 100, "currency": "CAD" }, "quantity": 100, "sectionName": "Property" }
+            ] } }
+            """,
+            "/api/v3/data/item/home/history": """
+            { "data": { "itemCurrency": "CAD", "itemDataPoints": [
+              { "date": "\(dayString(daysAgo: 60))", "value": 480 },
+              { "date": "\(dayString(daysAgo: 0))", "value": 500 }
+            ] } }
+            """,
+            "/api/v3/data/item/reserve/history": """
+            { "data": { "itemCurrency": "CAD", "itemDataPoints": [
+              { "date": "\(dayString(daysAgo: 30))", "value": 100 },
+              { "date": "\(dayString(daysAgo: 1))", "value": 100 },
+              { "date": "\(dayString(daysAgo: 0))", "value": 100 }
+            ] } }
+            """
+        ]
+        let (service, _, defaults, suiteName) = stubbedService(routes: routes)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let section = try await service.dashboard(sectionName: "Property", includeSectionHistory: true).tableSection
+
+        XCTAssertEqual(section.dayChange?.amount, 20)
+        XCTAssertEqual(section.monthChange?.amount, 20)
+        XCTAssertEqual(section.rows.first { $0.id == "home" }?.dayChange?.amount, 20)
+        XCTAssertEqual(section.trend.map(\.value), [580, 580, 600])
+    }
+
+    func testFailedHistoryRequestReusesOnlyTheSamePortfoliosSeries() async throws {
+        struct CachedPortfolio: Codable {
+            var savedAt: Date
+            var portfolio: KuberaPortfolio
+            var history: KuberaPortfolioHistory?
+        }
+        let today = KuberaPortfolioHistory.day(containing: Date())
+        let history = KuberaPortfolioHistory(points: [KuberaHistoryPoint(date: today.addingTimeInterval(-86_400), netWorth: 1_000_000)])
+        var routes = brokerageRoutes
+        routes["/api/v3/data/portfolio/p1/history"] = nil
+
+        func dayChange(cachedPortfolioID: String) async throws -> KuberaValueChange? {
+            let (service, _, defaults, suiteName) = stubbedService(routes: routes)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let cached = KuberaPortfolio(id: cachedPortfolioID, name: "Cached", netWorth: 1_000_000, assetTotal: 1_000_000, debtTotal: 0)
+            defaults.set(try JSONEncoder().encode(CachedPortfolio(savedAt: Date(), portfolio: cached, history: history)), forKey: "KuberaPortfolioCache")
+            return try await service.dashboard(forceRefresh: true).oneDayNetWorthChange
+        }
+
+        let samePortfolio = try await dayChange(cachedPortfolioID: "p1")
+        let otherPortfolio = try await dayChange(cachedPortfolioID: "other")
+
+        XCTAssertEqual(samePortfolio?.amount, 600 - 1_000_000)
+        XCTAssertNil(otherPortfolio)
+    }
+
+    func testCostBasisTreatsAnUnlabelledValueAsThePortfolioCurrency() async throws {
+        let portfolio = KuberaPortfolio(
+            id: "portfolio",
+            name: "Main",
+            ticker: "USD",
+            netWorth: 1_200,
+            assetTotal: 1_200,
+            debtTotal: 0,
+            assets: [
+                KuberaAsset(id: "bare", name: "Bare", value: MoneyValue(amount: 900), cost: MoneyValue(amount: 600, currency: "USD"), sectionName: "Brokerage"),
+                KuberaAsset(id: "labelled", name: "Labelled", value: MoneyValue(amount: 300, currency: "USD"), cost: MoneyValue(amount: 300), sectionName: "Brokerage")
+            ]
+        )
+
+        let dashboard = try await dashboard(fromCached: portfolio, sectionName: "Brokerage")
+
+        XCTAssertEqual(dashboard.tableSection.allTimeChange?.amount, 300)
     }
 
     func testDashboardCalculatesAllTimeChanges() async throws {
@@ -445,8 +696,11 @@ final class KuberaCoreTests: XCTestCase {
             defaults.set(try JSONEncoder().encode(CachedItemHistories(entries: entries)), forKey: "KuberaItemHistoryCache")
         }
 
+        // No routes: anything the caches do not cover fails here instead of reaching Kubera.
+        let credentials = KuberaCredentials(apiKey: "cached-\(UUID().uuidString)", secret: "secret")
         return try await KuberaPortfolioService(
-            credentials: KuberaCredentials(apiKey: "key", secret: "secret"),
+            credentials: credentials,
+            apiClient: KuberaAPIClient(credentials: credentials, session: KuberaStubProtocol.session()),
             defaults: defaults
         ).dashboard(sectionName: sectionName, includeSectionHistory: itemHistories != nil)
     }
@@ -489,8 +743,10 @@ final class KuberaCoreTests: XCTestCase {
         let cache = CachedPortfolio(savedAt: Date(), portfolio: portfolio)
         defaults.set(try JSONEncoder().encode(cache), forKey: "KuberaPortfolioCache")
 
+        let credentials = KuberaCredentials(apiKey: "key", secret: "secret")
         let service = KuberaPortfolioService(
-            credentials: KuberaCredentials(apiKey: "key", secret: "secret"),
+            credentials: credentials,
+            apiClient: KuberaAPIClient(credentials: credentials, session: KuberaStubProtocol.session()),
             defaults: defaults
         )
         let dashboard = try await service.dashboard(sectionName: "Brokerage")
@@ -532,8 +788,10 @@ final class KuberaCoreTests: XCTestCase {
         let cache = CachedPortfolio(savedAt: Date(), portfolio: portfolio)
         defaults.set(try JSONEncoder().encode(cache), forKey: "KuberaPortfolioCache")
 
+        let credentials = KuberaCredentials(apiKey: "key", secret: "secret")
         let dashboard = try await KuberaPortfolioService(
-            credentials: KuberaCredentials(apiKey: "key", secret: "secret"),
+            credentials: credentials,
+            apiClient: KuberaAPIClient(credentials: credentials, session: KuberaStubProtocol.session()),
             defaults: defaults
         ).dashboard(sectionName: "Brokerage")
 
@@ -659,4 +917,49 @@ final class KuberaCoreTests: XCTestCase {
 
         XCTAssertEqual(KuberaSectionCatalog.sectionNames(defaults: defaults), ["Brokerage", "Cash"])
     }
+}
+
+/// Answers requests from routes registered per API token, so tests that share the class never see each other's routes and nothing reaches Kubera.
+final class KuberaStubProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var routes: [String: [String: String]] = [:]
+    nonisolated(unsafe) private static var requests: [String: [String]] = [:]
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [KuberaStubProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func setRoutes(_ routes: [String: String], for token: String) {
+        lock.withLock { self.routes[token] = routes }
+    }
+
+    static func requests(for token: String) -> [String] {
+        lock.withLock { requests[token] ?? [] }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let token = request.value(forHTTPHeaderField: "x-api-token") ?? ""
+        let path = request.url?.path ?? ""
+        let body = Self.lock.withLock { () -> String? in
+            Self.requests[token, default: []].append(path)
+            return Self.routes[token]?[path]
+        }
+
+        let response = HTTPURLResponse(url: request.url!, statusCode: body == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data((body ?? "{}").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

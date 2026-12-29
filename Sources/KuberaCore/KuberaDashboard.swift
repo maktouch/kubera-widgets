@@ -218,8 +218,10 @@ public final class KuberaPortfolioService: @unchecked Sendable {
             // History only supplies baselines, so a failure here must not cost the portfolio that was just fetched. The last series that did load still holds the older baselines.
             if let fetched = try? await apiClient.fetchNetWorthHistory(portfolioID: portfolio.id) {
                 history = fetched
+            } else if let previous = cacheStore.cached(maxAge: .infinity), previous.portfolio.id == portfolio.id {
+                history = previous.history
             } else {
-                history = cacheStore.cached(maxAge: .infinity)?.history
+                history = nil
             }
             fetchedAt = Date()
             cacheStore.save(portfolio, history: history, savedAt: fetchedAt)
@@ -242,8 +244,18 @@ public final class KuberaPortfolioService: @unchecked Sendable {
     ) async -> [String: KuberaItemHistory] {
         let assets = sectionSelection(in: portfolio, requestedSectionName: sectionName).assets
         let portfolioCurrency = portfolio.displayCurrencyCode
-        let foreignCurrencies = Set(assets.compactMap { $0.value.currency?.uppercased() }).subtracting([portfolioCurrency])
-        let references = foreignCurrencies.compactMap { KuberaSectionHistory.exchangeRateReference(for: $0, in: portfolio.assets)?.id }
+        var references = Set<String>()
+        for asset in assets {
+            guard let currency = asset.value.currency?.uppercased(), currency != portfolioCurrency else {
+                continue
+            }
+            if let reference = KuberaSectionHistory.exchangeRateReference(for: currency, in: portfolio.assets) {
+                references.insert(reference.id)
+            } else if asset.value.amount != 0 {
+                // Without a rate for this holding the section history cannot be built, so its requests would be wasted.
+                return [:]
+            }
+        }
 
         var seen = Set<String>()
         let wanted = (assets.map(\.id) + references).filter { seen.insert($0).inserted }
@@ -254,11 +266,14 @@ public final class KuberaPortfolioService: @unchecked Sendable {
             return histories
         }
 
-        // Nothing older than the month baseline and its tolerance is ever read.
+        // No day before the month baseline and its tolerance is ever asked for.
         let cutoff = KuberaPortfolioHistory.day(containing: Date()).addingTimeInterval(-45 * 24 * 60 * 60)
         var fetched: [String: KuberaItemHistory] = [:]
         // A few at a time: a large section should not open a connection per asset at once.
         for start in stride(from: 0, to: missing.count, by: 6) {
+            guard !Task.isCancelled else {
+                break
+            }
             let batch = missing[start..<min(start + 6, missing.count)]
             await withTaskGroup(of: (String, KuberaItemHistory?).self) { group in
                 for id in batch {
@@ -267,17 +282,18 @@ public final class KuberaPortfolioService: @unchecked Sendable {
                     }
                 }
                 for await (id, history) in group {
-                    guard var history else {
+                    guard let history else {
                         continue
                     }
-                    history.points.removeAll { $0.date < cutoff }
-                    fetched[id] = history
+                    // A reference is kept whole: an older point carried into the window is converted at the rate of its own day.
+                    fetched[id] = references.contains(id) ? history : history.trimmed(from: cutoff)
                 }
             }
         }
 
         if !fetched.isEmpty {
-            itemHistoryStore.merge(fetched, fetchedAt: Date(), keepingFetchedSince: portfolioFetchedAt)
+            // Never earlier than the portfolio, even if the clock stepped back, or the entries would read as stale next time.
+            itemHistoryStore.merge(fetched, fetchedAt: max(Date(), portfolioFetchedAt), keepingFetchedSince: portfolioFetchedAt)
             histories.merge(fetched) { _, new in new }
         }
         return histories
@@ -349,8 +365,11 @@ public final class KuberaPortfolioService: @unchecked Sendable {
         let grouped = Dictionary(grouping: visibleAssets) { asset in
             asset.sectionName ?? asset.sheetName ?? "Assets"
         }
+        // Ties go to the name that sorts first, so every call picks the same section.
         let largest = grouped.max { lhs, rhs in
-            lhs.value.reduce(0) { $0 + $1.value.amount } < rhs.value.reduce(0) { $0 + $1.value.amount }
+            let lhsTotal = lhs.value.reduce(0) { $0 + $1.value.amount }
+            let rhsTotal = rhs.value.reduce(0) { $0 + $1.value.amount }
+            return lhsTotal == rhsTotal ? lhs.key > rhs.key : lhsTotal < rhsTotal
         }
         return (largest?.key ?? "Assets", largest?.value ?? visibleAssets)
     }
@@ -421,7 +440,7 @@ public final class KuberaPortfolioService: @unchecked Sendable {
             totalCurrencyCode: sectionCurrencyCode,
             dayChange: sectionChange(since: dayBaseline, interval: dayInterval),
             monthChange: sectionChange(since: monthBaseline, interval: monthInterval),
-            allTimeChange: costBasisChange(for: sortedAssets),
+            allTimeChange: costBasisChange(for: sortedAssets, portfolioCurrency: portfolio.displayCurrencyCode),
             trend: sectionHistoryTrendPoints(from: sectionHistory, today: today, current: total, now: now)
                 ?? sectionTrendPoints(from: snapshots, assetIDs: assetIDs, current: total, now: now)
         )
@@ -434,7 +453,7 @@ public final class KuberaPortfolioService: @unchecked Sendable {
         return KuberaValueChange(current: portfolio.netWorth, baseline: start.value, baselineDate: start.date)
     }
 
-    private func costBasisChange(for assets: [KuberaAsset]) -> KuberaValueChange? {
+    private func costBasisChange(for assets: [KuberaAsset], portfolioCurrency: String) -> KuberaValueChange? {
         var value = 0.0
         var cost = 0.0
         var currencies = Set<String>()
@@ -444,14 +463,14 @@ public final class KuberaPortfolioService: @unchecked Sendable {
                 continue
             }
 
-            let valueCurrency = asset.value.currency?.uppercased()
+            let valueCurrency = asset.value.currency?.uppercased() ?? portfolioCurrency
             let costCurrency = assetCost.currency?.uppercased() ?? valueCurrency
             // Kubera can report a cost in the portfolio currency for an asset valued in another one, and the API has no exchange rate to bridge them.
             guard costCurrency == valueCurrency else {
                 return nil
             }
 
-            currencies.insert(valueCurrency ?? "")
+            currencies.insert(valueCurrency)
             value += asset.value.amount
             cost += assetCost.amount
         }
@@ -584,13 +603,15 @@ private extension String {
 struct KuberaSectionHistory {
     /// Days on which every asset has a usable value, oldest first.
     let days: [Date]
+    /// Converted values, by asset and day. A point that could not be converted has no entry.
     private let values: [String: [Date: Double]]
-    private let assetDays: [String: [Date]]
+    /// Every day each asset has a point, convertible or not, oldest first.
+    private let pointDays: [String: [Date]]
 
     /// Nil when any asset's history is missing, or a foreign currency with a balance among them has no exchange-rate reference.
     init?(assets: [KuberaAsset], allAssets: [KuberaAsset], histories: [String: KuberaItemHistory], portfolioCurrency: String) {
         var values: [String: [Date: Double]] = [:]
-        var unusableDays = Set<Date>()
+        var pointDays: [String: [Date]] = [:]
         var exchangeRates: [String: [Date: Double]] = [:]
 
         for asset in assets {
@@ -612,8 +633,10 @@ struct KuberaSectionHistory {
                 // An empty position is zero at any rate, so it must not hold up a section for want of a reference.
                 let needsRate = history.points.contains { $0.value != 0 }
                 if needsRate, exchangeRates[assetCurrency] == nil {
+                    // The reference's value over quantity is only the rate if its series is in the portfolio currency too.
                     guard let reference = Self.exchangeRateReference(for: assetCurrency, in: allAssets),
-                          let referenceHistory = histories[reference.id]
+                          let referenceHistory = histories[reference.id],
+                          (referenceHistory.currency?.uppercased() ?? portfolioCurrency) == portfolioCurrency
                     else {
                         return nil
                     }
@@ -626,33 +649,38 @@ struct KuberaSectionHistory {
                         assetValues[point.date] = 0
                     } else if let rate = rates[point.date] {
                         assetValues[point.date] = point.value / rate
-                    } else {
-                        unusableDays.insert(point.date)
                     }
                 }
             }
             values[asset.id] = assetValues
+            pointDays[asset.id] = history.points.map(\.date).sorted()
         }
 
-        let days = Set(values.values.flatMap(\.keys)).subtracting(unusableDays).sorted()
+        // A day is usable when, for every asset, the point its value comes from (that day's, or the latest earlier one) could be converted.
+        // Carrying a value past a later point that could not be converted would present a stale figure as that day's.
+        let days = Set(pointDays.values.joined()).sorted().filter { day in
+            pointDays.allSatisfy { id, assetDays in
+                guard let source = assetDays.last(where: { $0 <= day }) else {
+                    return true
+                }
+                return values[id]?[source] != nil
+            }
+        }
         guard !days.isEmpty else {
             return nil
         }
 
         self.days = days
         self.values = values
-        self.assetDays = values.mapValues { $0.keys.sorted() }
+        self.pointDays = pointDays
     }
 
     /// The asset's value on `day`, carried from its latest earlier point when that day has none. Nil before its first point: it was not held yet.
     func value(of assetID: String, on day: Date) -> Double? {
-        guard let assetValues = values[assetID] else {
+        guard let source = pointDays[assetID]?.last(where: { $0 <= day }) else {
             return nil
         }
-        if let value = assetValues[day] {
-            return value
-        }
-        return assetDays[assetID]?.last { $0 < day }.flatMap { assetValues[$0] }
+        return values[assetID]?[source]
     }
 
     func total(on day: Date) -> Double {
@@ -667,7 +695,8 @@ struct KuberaSectionHistory {
 
     /// The largest holding in `currency` whose quantity is its amount, so that its history's value over quantity is the exchange rate.
     static func exchangeRateReference(for currency: String, in assets: [KuberaAsset]) -> KuberaAsset? {
-        assets
+        let currency = currency.uppercased()
+        return assets
             .filter { asset in
                 guard asset.value.currency?.uppercased() == currency,
                       asset.rate == nil,

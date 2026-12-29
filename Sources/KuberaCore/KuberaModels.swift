@@ -335,10 +335,13 @@ public struct KuberaPortfolioHistory: Codable, Equatable, Sendable {
     }
 
     /// The calendar day `date` falls on, in the form history points use: midnight UTC of that day.
+    /// Only the calendar's time zone is used. Kubera's dates are Gregorian, whatever calendar the device is set to.
     public static func day(containing date: Date, calendar: Calendar = .current) -> Date {
+        var local = Calendar(identifier: .gregorian)
+        local.timeZone = calendar.timeZone
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
-        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        let components = local.dateComponents([.year, .month, .day], from: date)
         return utc.date(from: components) ?? date
     }
 
@@ -420,6 +423,15 @@ public struct KuberaItemHistory: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         currency = try? container.decodeIfPresent(String.self, forKey: .currency)
         points = (try container.decodeIfPresent([Lossy<KuberaItemHistoryPoint>].self, forKey: .points) ?? []).compactMap(\.value)
+    }
+
+    /// Drops the points before `cutoff`, except the latest of them: a later day with no point of its own takes its value from there.
+    func trimmed(from cutoff: Date) -> KuberaItemHistory {
+        var kept = points.filter { $0.date >= cutoff }
+        if let anchor = points.filter({ $0.date < cutoff }).max(by: { $0.date < $1.date }) {
+            kept.insert(anchor, at: 0)
+        }
+        return KuberaItemHistory(currency: currency, points: kept)
     }
 }
 

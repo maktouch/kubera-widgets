@@ -428,6 +428,8 @@ struct FinanceChangeLine: View {
             Text(label)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .frame(width: 42, alignment: .leading)
 
             if let change {
