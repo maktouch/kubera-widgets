@@ -127,7 +127,7 @@ public final class KuberaSettingsStore: @unchecked Sendable {
     public func saveDefaultsSettings(_ settings: KuberaSettings) throws {
         let data = try JSONEncoder().encode(settings)
         defaults.set(data, forKey: defaultsKey)
-        KuberaSharedDefaults.mirrorToWidgetContainer()
+        KuberaSharedDefaults.mirrorToWidgetContainer(from: defaults)
     }
 
     public func loadAppGroupDefaultsSettings() -> KuberaSettings? {
@@ -142,7 +142,7 @@ public final class KuberaSettingsStore: @unchecked Sendable {
 
     public func deleteDefaultsSettings() {
         defaults.removeObject(forKey: defaultsKey)
-        KuberaSharedDefaults.mirrorToWidgetContainer()
+        KuberaSharedDefaults.mirrorToWidgetContainer(from: defaults)
     }
 
     public var isUsingSharedKeychainGroup: Bool {

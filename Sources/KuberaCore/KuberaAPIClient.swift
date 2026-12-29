@@ -41,6 +41,16 @@ public struct KuberaAPIClient: Sendable {
         return envelope.data
     }
 
+    public func fetchNetWorthHistory(portfolioID: String) async throws -> KuberaPortfolioHistory {
+        let envelope: KuberaPortfolioHistoryEnvelope = try await request(path: "/api/v3/data/portfolio/\(portfolioID)/history")
+        return envelope.data
+    }
+
+    public func fetchItemHistory(itemID: String) async throws -> KuberaItemHistory {
+        let envelope: KuberaItemHistoryEnvelope = try await request(path: "/api/v3/data/item/\(itemID)/history")
+        return envelope.data
+    }
+
     public func request<Response: Decodable>(
         path: String,
         method: String = "GET",
