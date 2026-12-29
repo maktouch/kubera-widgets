@@ -11,6 +11,8 @@ public struct KuberaDashboard: Equatable, Sendable {
     public var investable: Double
     public var oneDayNetWorthChange: KuberaValueChange?
     public var oneMonthNetWorthChange: KuberaValueChange?
+    /// Net worth change since the portfolio start date.
+    public var allTimeNetWorthChange: KuberaValueChange?
     public var oneDayInvestableChange: KuberaValueChange?
     public var allocation: [KuberaAllocationSlice]
     public var tableSection: KuberaAssetSection
@@ -28,6 +30,7 @@ public struct KuberaDashboard: Equatable, Sendable {
         investable: Double,
         oneDayNetWorthChange: KuberaValueChange?,
         oneMonthNetWorthChange: KuberaValueChange?,
+        allTimeNetWorthChange: KuberaValueChange?,
         oneDayInvestableChange: KuberaValueChange?,
         allocation: [KuberaAllocationSlice],
         tableSection: KuberaAssetSection,
@@ -44,6 +47,7 @@ public struct KuberaDashboard: Equatable, Sendable {
         self.investable = investable
         self.oneDayNetWorthChange = oneDayNetWorthChange
         self.oneMonthNetWorthChange = oneMonthNetWorthChange
+        self.allTimeNetWorthChange = allTimeNetWorthChange
         self.oneDayInvestableChange = oneDayInvestableChange
         self.allocation = allocation
         self.tableSection = tableSection
@@ -90,6 +94,8 @@ public struct KuberaAssetSection: Equatable, Sendable {
     public var totalCurrencyCode: String?
     public var dayChange: KuberaValueChange?
     public var monthChange: KuberaValueChange?
+    /// Gain over cost basis for the assets that have one. Nil when no asset has a cost, or a cost is in another currency than its value.
+    public var allTimeChange: KuberaValueChange?
     public var trend: [KuberaTrendPoint]
 
     public init(
@@ -100,6 +106,7 @@ public struct KuberaAssetSection: Equatable, Sendable {
         totalCurrencyCode: String? = nil,
         dayChange: KuberaValueChange?,
         monthChange: KuberaValueChange?,
+        allTimeChange: KuberaValueChange?,
         trend: [KuberaTrendPoint]
     ) {
         self.name = name
@@ -109,6 +116,7 @@ public struct KuberaAssetSection: Equatable, Sendable {
         self.totalCurrencyCode = totalCurrencyCode
         self.dayChange = dayChange
         self.monthChange = monthChange
+        self.allTimeChange = allTimeChange
         self.trend = trend
     }
 }
@@ -149,7 +157,7 @@ public enum KuberaSectionCatalog {
             return names
         }
 
-        if let portfolio = KuberaPortfolioCacheStore(defaults: defaults).cachedPortfolio(maxAge: .infinity) {
+        if let portfolio = KuberaPortfolioCacheStore(defaults: defaults).cached(maxAge: .infinity)?.portfolio {
             let names = portfolio.availableSectionNames
             save(names, defaults: defaults)
             return names
@@ -164,7 +172,7 @@ public enum KuberaSectionCatalog {
 
     private static func save(_ names: [String], defaults: UserDefaults) {
         defaults.set(names, forKey: key)
-        KuberaSharedDefaults.mirrorToWidgetContainer()
+        KuberaSharedDefaults.mirrorToWidgetContainer(from: defaults)
     }
 }
 
@@ -173,6 +181,8 @@ public final class KuberaPortfolioService: @unchecked Sendable {
     private let apiClient: KuberaAPIClient
     private let cacheStore: KuberaPortfolioCacheStore
     private let snapshotStore: KuberaSnapshotStore
+    private let itemHistoryStore: KuberaItemHistoryStore
+    private let defaults: UserDefaults
 
     public init(
         credentials: KuberaCredentials,
@@ -183,25 +193,103 @@ public final class KuberaPortfolioService: @unchecked Sendable {
         self.apiClient = apiClient ?? KuberaAPIClient(credentials: credentials)
         self.cacheStore = KuberaPortfolioCacheStore(defaults: defaults)
         self.snapshotStore = KuberaSnapshotStore(defaults: defaults)
+        self.itemHistoryStore = KuberaItemHistoryStore(defaults: defaults)
+        self.defaults = defaults
     }
 
-    public func dashboard(sectionName requestedSectionName: String? = nil, forceRefresh: Bool = false) async throws -> KuberaDashboard {
+    /// - Parameter includeSectionHistory: Also load Kubera's value history for each asset in the section, one request per asset, so the section's day and month changes and its trend do not depend on local snapshots. Only worth it where the section is shown.
+    public func dashboard(
+        sectionName requestedSectionName: String? = nil,
+        forceRefresh: Bool = false,
+        includeSectionHistory: Bool = false
+    ) async throws -> KuberaDashboard {
         let maxAge = TimeInterval(max(1, credentials.cacheMinutes) * 60)
         let portfolio: KuberaPortfolio
+        let history: KuberaPortfolioHistory?
+        let fetchedAt: Date
 
-        if !forceRefresh, let cached = cacheStore.cachedPortfolio(maxAge: maxAge) {
-            portfolio = cached
-            KuberaSectionCatalog.save(cached)
+        if !forceRefresh, let cached = cacheStore.cached(maxAge: maxAge) {
+            portfolio = cached.portfolio
+            history = cached.history
+            fetchedAt = cached.savedAt
+            KuberaSectionCatalog.save(cached.portfolio, defaults: defaults)
         } else {
             portfolio = try await apiClient.fetchPortfolio()
-            cacheStore.save(portfolio)
-            snapshotStore.record(portfolio.snapshot(date: Date()))
+            // History only supplies baselines, so a failure here must not cost the portfolio that was just fetched. The last series that did load still holds the older baselines.
+            if let fetched = try? await apiClient.fetchNetWorthHistory(portfolioID: portfolio.id) {
+                history = fetched
+            } else {
+                history = cacheStore.cached(maxAge: .infinity)?.history
+            }
+            fetchedAt = Date()
+            cacheStore.save(portfolio, history: history, savedAt: fetchedAt)
+            snapshotStore.record(portfolio.snapshot(date: fetchedAt))
         }
 
-        return makeDashboard(from: portfolio, sectionName: requestedSectionName ?? credentials.defaultSectionName)
+        let sectionName = requestedSectionName ?? credentials.defaultSectionName
+        let itemHistories = includeSectionHistory
+            ? await sectionItemHistories(for: portfolio, sectionName: sectionName, portfolioFetchedAt: fetchedAt)
+            : [:]
+
+        return makeDashboard(from: portfolio, history: history, itemHistories: itemHistories, fetchedAt: fetchedAt, sectionName: sectionName)
     }
 
-    private func makeDashboard(from portfolio: KuberaPortfolio, sectionName requestedSectionName: String?) -> KuberaDashboard {
+    /// Histories for the section's assets, plus one exchange-rate reference per foreign currency among them. Whatever cannot be loaded is simply absent.
+    private func sectionItemHistories(
+        for portfolio: KuberaPortfolio,
+        sectionName: String?,
+        portfolioFetchedAt: Date
+    ) async -> [String: KuberaItemHistory] {
+        let assets = sectionSelection(in: portfolio, requestedSectionName: sectionName).assets
+        let portfolioCurrency = portfolio.displayCurrencyCode
+        let foreignCurrencies = Set(assets.compactMap { $0.value.currency?.uppercased() }).subtracting([portfolioCurrency])
+        let references = foreignCurrencies.compactMap { KuberaSectionHistory.exchangeRateReference(for: $0, in: portfolio.assets)?.id }
+
+        var seen = Set<String>()
+        let wanted = (assets.map(\.id) + references).filter { seen.insert($0).inserted }
+
+        var histories = itemHistoryStore.histories(fetchedSince: portfolioFetchedAt).filter { wanted.contains($0.key) }
+        let missing = wanted.filter { histories[$0] == nil }
+        guard !missing.isEmpty else {
+            return histories
+        }
+
+        // Nothing older than the month baseline and its tolerance is ever read.
+        let cutoff = KuberaPortfolioHistory.day(containing: Date()).addingTimeInterval(-45 * 24 * 60 * 60)
+        var fetched: [String: KuberaItemHistory] = [:]
+        // A few at a time: a large section should not open a connection per asset at once.
+        for start in stride(from: 0, to: missing.count, by: 6) {
+            let batch = missing[start..<min(start + 6, missing.count)]
+            await withTaskGroup(of: (String, KuberaItemHistory?).self) { group in
+                for id in batch {
+                    group.addTask { [apiClient] in
+                        (id, try? await apiClient.fetchItemHistory(itemID: id))
+                    }
+                }
+                for await (id, history) in group {
+                    guard var history else {
+                        continue
+                    }
+                    history.points.removeAll { $0.date < cutoff }
+                    fetched[id] = history
+                }
+            }
+        }
+
+        if !fetched.isEmpty {
+            itemHistoryStore.merge(fetched, fetchedAt: Date(), keepingFetchedSince: portfolioFetchedAt)
+            histories.merge(fetched) { _, new in new }
+        }
+        return histories
+    }
+
+    private func makeDashboard(
+        from portfolio: KuberaPortfolio,
+        history: KuberaPortfolioHistory?,
+        itemHistories: [String: KuberaItemHistory],
+        fetchedAt: Date,
+        sectionName requestedSectionName: String?
+    ) -> KuberaDashboard {
         let now = Date()
         let investable = portfolio.investable ?? portfolio.assets
             .filter { $0.investable == true && $0.hidden != true }
@@ -210,6 +298,12 @@ public final class KuberaPortfolioService: @unchecked Sendable {
         let dayInterval: TimeInterval = 24 * 60 * 60
         let monthInterval: TimeInterval = 30 * 24 * 60 * 60
         let snapshots = snapshotStore.snapshots()
+
+        // Kubera's own series gives the previous close and the close a month back without waiting for local snapshots to build up.
+        // A point further off than the tolerance is not the period the row is labelled with, so it is not used.
+        let today = KuberaPortfolioHistory.day(containing: now)
+        let dayBaseline = history?.point(onOrBefore: today.addingTimeInterval(-dayInterval), toleranceDays: 2)
+        let monthBaseline = history?.point(onOrBefore: today.addingTimeInterval(-monthInterval), toleranceDays: 7)
 
         let allocation = portfolio.allocationByAssetClass
             .filter { $0.value > 0 }
@@ -220,52 +314,89 @@ public final class KuberaPortfolioService: @unchecked Sendable {
             portfolioID: portfolio.id,
             portfolioName: portfolio.name,
             currencyCode: portfolio.displayCurrencyCode,
-            fetchedAt: portfolio.timestamp ?? now,
+            fetchedAt: fetchedAt,
             netWorth: portfolio.netWorth,
             assetTotal: portfolio.assetTotal,
             debtTotal: portfolio.debtTotal,
             investable: investable,
-            oneDayNetWorthChange: snapshotStore.valueChange(current: portfolio.netWorth, metric: .netWorth, interval: dayInterval, now: now),
-            oneMonthNetWorthChange: snapshotStore.valueChange(current: portfolio.netWorth, metric: .netWorth, interval: monthInterval, now: now),
-            oneDayInvestableChange: snapshotStore.valueChange(current: investable, metric: .investable, interval: dayInterval, now: now),
+            oneDayNetWorthChange: dayBaseline.map { KuberaValueChange(current: portfolio.netWorth, baseline: $0.netWorth, baselineDate: $0.date) }
+                ?? snapshotStore.valueChange(current: portfolio.netWorth, metric: .netWorth, interval: dayInterval, now: now),
+            oneMonthNetWorthChange: monthBaseline.map { KuberaValueChange(current: portfolio.netWorth, baseline: $0.netWorth, baselineDate: $0.date) }
+                ?? snapshotStore.valueChange(current: portfolio.netWorth, metric: .netWorth, interval: monthInterval, now: now),
+            allTimeNetWorthChange: allTimeNetWorthChange(from: portfolio),
+            oneDayInvestableChange: dayBaseline.flatMap { point in
+                point.investable.map { KuberaValueChange(current: investable, baseline: $0, baselineDate: point.date) }
+            } ?? snapshotStore.valueChange(current: investable, metric: .investable, interval: dayInterval, now: now),
             allocation: allocation,
-            tableSection: makeSection(from: portfolio, requestedSectionName: requestedSectionName, dayInterval: dayInterval, monthInterval: monthInterval, now: now, snapshots: snapshots),
-            netWorthTrend: trendPoints(from: snapshots, current: portfolio.netWorth, now: now) { $0.netWorth },
+            tableSection: makeSection(from: portfolio, requestedSectionName: requestedSectionName, itemHistories: itemHistories, today: today, dayInterval: dayInterval, monthInterval: monthInterval, now: now, snapshots: snapshots),
+            netWorthTrend: historyTrendPoints(from: history, today: today, current: portfolio.netWorth, now: now)
+                ?? trendPoints(from: snapshots, current: portfolio.netWorth, now: now) { $0.netWorth },
             cagr: portfolio.cagr
         )
+    }
+
+    private func sectionSelection(in portfolio: KuberaPortfolio, requestedSectionName: String?) -> (name: String, assets: [KuberaAsset]) {
+        let visibleAssets = portfolio.assets.filter { $0.hidden != true }
+
+        if let requestedSectionName, !requestedSectionName.isEmpty {
+            let assets = visibleAssets.filter {
+                $0.sectionName?.localizedCaseInsensitiveContains(requestedSectionName) == true ||
+                $0.sheetName?.localizedCaseInsensitiveContains(requestedSectionName) == true
+            }
+            return (requestedSectionName, assets)
+        }
+
+        let grouped = Dictionary(grouping: visibleAssets) { asset in
+            asset.sectionName ?? asset.sheetName ?? "Assets"
+        }
+        let largest = grouped.max { lhs, rhs in
+            lhs.value.reduce(0) { $0 + $1.value.amount } < rhs.value.reduce(0) { $0 + $1.value.amount }
+        }
+        return (largest?.key ?? "Assets", largest?.value ?? visibleAssets)
     }
 
     private func makeSection(
         from portfolio: KuberaPortfolio,
         requestedSectionName: String?,
+        itemHistories: [String: KuberaItemHistory],
+        today: Date,
         dayInterval: TimeInterval,
         monthInterval: TimeInterval,
         now: Date,
         snapshots: [KuberaPortfolioSnapshot]
     ) -> KuberaAssetSection {
-        let visibleAssets = portfolio.assets.filter { $0.hidden != true }
-        let sectionName: String
-        let sectionAssets: [KuberaAsset]
-
-        if let requestedSectionName, !requestedSectionName.isEmpty {
-            sectionName = requestedSectionName
-            sectionAssets = visibleAssets.filter {
-                $0.sectionName?.localizedCaseInsensitiveContains(requestedSectionName) == true ||
-                $0.sheetName?.localizedCaseInsensitiveContains(requestedSectionName) == true
-            }
-        } else {
-            let grouped = Dictionary(grouping: visibleAssets) { asset in
-                asset.sectionName ?? asset.sheetName ?? "Assets"
-            }
-            let largest = grouped.max { lhs, rhs in
-                lhs.value.reduce(0) { $0 + $1.value.amount } < rhs.value.reduce(0) { $0 + $1.value.amount }
-            }
-            sectionName = largest?.key ?? "Assets"
-            sectionAssets = largest?.value ?? visibleAssets
-        }
+        let (sectionName, sectionAssets) = sectionSelection(in: portfolio, requestedSectionName: requestedSectionName)
 
         let sortedAssets = sectionAssets.sorted { $0.value.amount > $1.value.amount }
         let assetIDs = sortedAssets.map(\.id)
+        let total = sortedAssets.reduce(0) { $0 + $1.value.amount }
+
+        // Same baselines as net worth, rebuilt from the assets' own histories. Without them, local snapshots are the only source.
+        let sectionHistory = KuberaSectionHistory(
+            assets: sortedAssets,
+            allAssets: portfolio.assets,
+            histories: itemHistories,
+            portfolioCurrency: portfolio.displayCurrencyCode
+        )
+        let dayBaseline = sectionHistory?.day(onOrBefore: today.addingTimeInterval(-dayInterval), toleranceDays: 2)
+        let monthBaseline = sectionHistory?.day(onOrBefore: today.addingTimeInterval(-monthInterval), toleranceDays: 7)
+
+        func assetChange(_ asset: KuberaAsset, since baseline: Date?, interval: TimeInterval) -> KuberaValueChange? {
+            guard let sectionHistory, let baseline else {
+                return snapshotStore.assetChange(assetID: asset.id, current: asset.value.amount, interval: interval, now: now)
+            }
+            // An asset that did not exist on the baseline day has no change to show; a snapshot from some other day is not a substitute.
+            return sectionHistory.value(of: asset.id, on: baseline).map {
+                KuberaValueChange(current: asset.value.amount, baseline: $0, baselineDate: baseline)
+            }
+        }
+
+        func sectionChange(since baseline: Date?, interval: TimeInterval) -> KuberaValueChange? {
+            guard let sectionHistory, let baseline else {
+                return snapshotStore.assetGroupChange(assetIDs: assetIDs, current: total, interval: interval, now: now)
+            }
+            return KuberaValueChange(current: total, baseline: sectionHistory.total(on: baseline), baselineDate: baseline)
+        }
         let sectionCurrencies = Set(sortedAssets.compactMap { $0.value.currency?.uppercased() })
         let sectionCurrencyCode = sectionCurrencies.count == 1 ? sectionCurrencies.first : (sortedAssets.isEmpty ? portfolio.displayCurrencyCode : nil)
         let sectionSheetIDs = Set(sortedAssets.compactMap { $0.sheetID?.nilIfBlank })
@@ -277,8 +408,8 @@ public final class KuberaPortfolioService: @unchecked Sendable {
                 ticker: asset.ticker,
                 value: asset.value.amount,
                 currencyCode: asset.value.currency?.uppercased() ?? portfolio.displayCurrencyCode,
-                dayChange: snapshotStore.assetChange(assetID: asset.id, current: asset.value.amount, interval: dayInterval, now: now),
-                monthChange: snapshotStore.assetChange(assetID: asset.id, current: asset.value.amount, interval: monthInterval, now: now)
+                dayChange: assetChange(asset, since: dayBaseline, interval: dayInterval),
+                monthChange: assetChange(asset, since: monthBaseline, interval: monthInterval)
             )
         }
 
@@ -286,12 +417,80 @@ public final class KuberaPortfolioService: @unchecked Sendable {
             name: sectionName,
             sheetID: sectionSheetID,
             rows: rows,
-            total: sortedAssets.reduce(0) { $0 + $1.value.amount },
+            total: total,
             totalCurrencyCode: sectionCurrencyCode,
-            dayChange: snapshotStore.assetGroupChange(assetIDs: assetIDs, current: sortedAssets.reduce(0) { $0 + $1.value.amount }, interval: dayInterval, now: now),
-            monthChange: snapshotStore.assetGroupChange(assetIDs: assetIDs, current: sortedAssets.reduce(0) { $0 + $1.value.amount }, interval: monthInterval, now: now),
-            trend: sectionTrendPoints(from: snapshots, assetIDs: assetIDs, current: sortedAssets.reduce(0) { $0 + $1.value.amount }, now: now)
+            dayChange: sectionChange(since: dayBaseline, interval: dayInterval),
+            monthChange: sectionChange(since: monthBaseline, interval: monthInterval),
+            allTimeChange: costBasisChange(for: sortedAssets),
+            trend: sectionHistoryTrendPoints(from: sectionHistory, today: today, current: total, now: now)
+                ?? sectionTrendPoints(from: snapshots, assetIDs: assetIDs, current: total, now: now)
         )
+    }
+
+    private func allTimeNetWorthChange(from portfolio: KuberaPortfolio) -> KuberaValueChange? {
+        guard let start = portfolio.chart?.points.min(by: { $0.date < $1.date }) else {
+            return nil
+        }
+        return KuberaValueChange(current: portfolio.netWorth, baseline: start.value, baselineDate: start.date)
+    }
+
+    private func costBasisChange(for assets: [KuberaAsset]) -> KuberaValueChange? {
+        var value = 0.0
+        var cost = 0.0
+        var currencies = Set<String>()
+
+        for asset in assets {
+            guard let assetCost = asset.cost else {
+                continue
+            }
+
+            let valueCurrency = asset.value.currency?.uppercased()
+            let costCurrency = assetCost.currency?.uppercased() ?? valueCurrency
+            // Kubera can report a cost in the portfolio currency for an asset valued in another one, and the API has no exchange rate to bridge them.
+            guard costCurrency == valueCurrency else {
+                return nil
+            }
+
+            currencies.insert(valueCurrency ?? "")
+            value += asset.value.amount
+            cost += assetCost.amount
+        }
+
+        guard currencies.count == 1 else {
+            return nil
+        }
+        // A cost basis has no single purchase date.
+        return KuberaValueChange(current: value, baseline: cost, baselineDate: .distantPast)
+    }
+
+    /// The last 30 days of closes followed by the live value, or nil when the series has no close in that window.
+    private func historyTrendPoints(from history: KuberaPortfolioHistory?, today: Date, current: Double, now: Date) -> [KuberaTrendPoint]? {
+        let cutoff = today.addingTimeInterval(-30 * 24 * 60 * 60)
+        // Today's point is left out: the live value stands in for it.
+        let closes = (history?.points ?? [])
+            .filter { $0.date >= cutoff && $0.date < today }
+            .sorted { $0.date < $1.date }
+            .map { KuberaTrendPoint(date: $0.date, value: $0.netWorth) }
+
+        guard !closes.isEmpty else {
+            return nil
+        }
+        return closes + [KuberaTrendPoint(date: now, value: current)]
+    }
+
+    private func sectionHistoryTrendPoints(from history: KuberaSectionHistory?, today: Date, current: Double, now: Date) -> [KuberaTrendPoint]? {
+        let cutoff = today.addingTimeInterval(-30 * 24 * 60 * 60)
+        guard let history else {
+            return nil
+        }
+
+        let closes = history.days
+            .filter { $0 >= cutoff && $0 < today }
+            .map { KuberaTrendPoint(date: $0, value: history.total(on: $0)) }
+        guard !closes.isEmpty else {
+            return nil
+        }
+        return closes + [KuberaTrendPoint(date: now, value: current)]
     }
 
     private func trendPoints(
@@ -377,9 +576,175 @@ private extension String {
     }
 }
 
+/// Day-by-day values for a group of assets, each in its own currency, rebuilt from Kubera's item histories.
+///
+/// Kubera reports an item's history in the portfolio currency. For an asset held in another currency, each day's value is converted back
+/// with that day's exchange rate, which is read off a reference asset in the same currency whose quantity is its amount (cash, typically):
+/// for such an asset, value divided by quantity is the rate Kubera used that day.
+struct KuberaSectionHistory {
+    /// Days on which every asset has a usable value, oldest first.
+    let days: [Date]
+    private let values: [String: [Date: Double]]
+    private let assetDays: [String: [Date]]
+
+    /// Nil when any asset's history is missing, or a foreign currency with a balance among them has no exchange-rate reference.
+    init?(assets: [KuberaAsset], allAssets: [KuberaAsset], histories: [String: KuberaItemHistory], portfolioCurrency: String) {
+        var values: [String: [Date: Double]] = [:]
+        var unusableDays = Set<Date>()
+        var exchangeRates: [String: [Date: Double]] = [:]
+
+        for asset in assets {
+            guard let history = histories[asset.id] else {
+                return nil
+            }
+
+            let assetCurrency = asset.value.currency?.uppercased() ?? portfolioCurrency
+            let historyCurrency = history.currency?.uppercased() ?? portfolioCurrency
+            var assetValues: [Date: Double] = [:]
+            if historyCurrency == assetCurrency {
+                for point in history.points {
+                    assetValues[point.date] = point.value
+                }
+            } else {
+                guard historyCurrency == portfolioCurrency else {
+                    return nil
+                }
+                // An empty position is zero at any rate, so it must not hold up a section for want of a reference.
+                let needsRate = history.points.contains { $0.value != 0 }
+                if needsRate, exchangeRates[assetCurrency] == nil {
+                    guard let reference = Self.exchangeRateReference(for: assetCurrency, in: allAssets),
+                          let referenceHistory = histories[reference.id]
+                    else {
+                        return nil
+                    }
+                    exchangeRates[assetCurrency] = Self.exchangeRates(from: referenceHistory)
+                }
+
+                let rates = exchangeRates[assetCurrency] ?? [:]
+                for point in history.points {
+                    if point.value == 0 {
+                        assetValues[point.date] = 0
+                    } else if let rate = rates[point.date] {
+                        assetValues[point.date] = point.value / rate
+                    } else {
+                        unusableDays.insert(point.date)
+                    }
+                }
+            }
+            values[asset.id] = assetValues
+        }
+
+        let days = Set(values.values.flatMap(\.keys)).subtracting(unusableDays).sorted()
+        guard !days.isEmpty else {
+            return nil
+        }
+
+        self.days = days
+        self.values = values
+        self.assetDays = values.mapValues { $0.keys.sorted() }
+    }
+
+    /// The asset's value on `day`, carried from its latest earlier point when that day has none. Nil before its first point: it was not held yet.
+    func value(of assetID: String, on day: Date) -> Double? {
+        guard let assetValues = values[assetID] else {
+            return nil
+        }
+        if let value = assetValues[day] {
+            return value
+        }
+        return assetDays[assetID]?.last { $0 < day }.flatMap { assetValues[$0] }
+    }
+
+    func total(on day: Date) -> Double {
+        values.keys.reduce(0) { $0 + (value(of: $1, on: day) ?? 0) }
+    }
+
+    /// The latest usable day on or before `day`, looking back at most `toleranceDays` further.
+    func day(onOrBefore day: Date, toleranceDays: Int) -> Date? {
+        let earliest = day.addingTimeInterval(-Double(toleranceDays) * 86_400)
+        return days.last { $0 <= day && $0 >= earliest }
+    }
+
+    /// The largest holding in `currency` whose quantity is its amount, so that its history's value over quantity is the exchange rate.
+    static func exchangeRateReference(for currency: String, in assets: [KuberaAsset]) -> KuberaAsset? {
+        assets
+            .filter { asset in
+                guard asset.value.currency?.uppercased() == currency,
+                      asset.rate == nil,
+                      asset.value.amount > 0,
+                      let quantity = asset.quantity
+                else {
+                    return false
+                }
+                return abs(quantity - asset.value.amount) <= asset.value.amount * 1e-6
+            }
+            .max { $0.value.amount < $1.value.amount }
+    }
+
+    private static func exchangeRates(from history: KuberaItemHistory) -> [Date: Double] {
+        var rates: [Date: Double] = [:]
+        for point in history.points {
+            if let quantity = point.quantity, quantity > 0, point.value > 0 {
+                rates[point.date] = point.value / quantity
+            }
+        }
+        return rates
+    }
+}
+
+private struct KuberaItemHistoryCache: Codable {
+    struct Entry: Codable {
+        var fetchedAt: Date
+        var history: KuberaItemHistory
+    }
+
+    var entries: [String: Entry] = [:]
+}
+
+private final class KuberaItemHistoryStore {
+    // Section widgets refresh side by side in one process; without this their read-merge-write cycles would drop each other's entries.
+    private static let lock = NSLock()
+    private let defaults: UserDefaults
+    private let key = "KuberaItemHistoryCache"
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    /// Histories fetched at or after `date`. An entry from before the current portfolio was fetched may be missing its latest closes.
+    func histories(fetchedSince date: Date) -> [String: KuberaItemHistory] {
+        Self.lock.withLock {
+            load().entries.filter { $0.value.fetchedAt >= date }.mapValues(\.history)
+        }
+    }
+
+    func merge(_ histories: [String: KuberaItemHistory], fetchedAt: Date, keepingFetchedSince date: Date) {
+        Self.lock.withLock {
+            var cache = load()
+            cache.entries = cache.entries.filter { $0.value.fetchedAt >= date }
+            for (id, history) in histories {
+                cache.entries[id] = KuberaItemHistoryCache.Entry(fetchedAt: fetchedAt, history: history)
+            }
+            if let data = try? JSONEncoder().encode(cache) {
+                defaults.set(data, forKey: key)
+            }
+        }
+    }
+
+    private func load() -> KuberaItemHistoryCache {
+        guard let data = defaults.data(forKey: key),
+              let cache = try? JSONDecoder().decode(KuberaItemHistoryCache.self, from: data)
+        else {
+            return KuberaItemHistoryCache()
+        }
+        return cache
+    }
+}
+
 private struct KuberaPortfolioCache: Codable {
     var savedAt: Date
     var portfolio: KuberaPortfolio
+    var history: KuberaPortfolioHistory?
 }
 
 private final class KuberaPortfolioCacheStore {
@@ -390,22 +755,22 @@ private final class KuberaPortfolioCacheStore {
         self.defaults = defaults
     }
 
-    func cachedPortfolio(maxAge: TimeInterval) -> KuberaPortfolio? {
+    func cached(maxAge: TimeInterval) -> KuberaPortfolioCache? {
         guard let data = defaults.data(forKey: key),
               let cache = try? JSONDecoder().decode(KuberaPortfolioCache.self, from: data),
               Date().timeIntervalSince(cache.savedAt) <= maxAge
         else {
             return nil
         }
-        return cache.portfolio
+        return cache
     }
 
-    func save(_ portfolio: KuberaPortfolio) {
-        let cache = KuberaPortfolioCache(savedAt: Date(), portfolio: portfolio)
+    func save(_ portfolio: KuberaPortfolio, history: KuberaPortfolioHistory?, savedAt: Date) {
+        let cache = KuberaPortfolioCache(savedAt: savedAt, portfolio: portfolio, history: history)
         if let data = try? JSONEncoder().encode(cache) {
             defaults.set(data, forKey: key)
             KuberaSectionCatalog.save(portfolio, defaults: defaults)
-            KuberaSharedDefaults.mirrorToWidgetContainer()
+            KuberaSharedDefaults.mirrorToWidgetContainer(from: defaults)
         }
     }
 }

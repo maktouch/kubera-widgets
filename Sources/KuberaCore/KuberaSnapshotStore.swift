@@ -60,7 +60,7 @@ public final class KuberaSnapshotStore: @unchecked Sendable {
 
         if let data = try? JSONEncoder().encode(values) {
             defaults.set(data, forKey: key)
-            KuberaSharedDefaults.mirrorToWidgetContainer()
+            KuberaSharedDefaults.mirrorToWidgetContainer(from: defaults)
         }
     }
 

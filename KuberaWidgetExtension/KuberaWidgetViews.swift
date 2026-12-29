@@ -23,8 +23,10 @@ struct MetricWidgetView: View {
                     currencyCode: dashboard.currencyCode,
                     dayChange: dashboard.oneDayNetWorthChange,
                     monthChange: dashboard.oneMonthNetWorthChange,
+                    allTimeChange: dashboard.allTimeNetWorthChange,
                     dayFallback: cagrFallback(.primary, from: dashboard.cagr),
                     monthFallback: cagrFallback(.secondary, from: dashboard.cagr),
+                    allTimeFallback: cagrFallback(.allTime, from: dashboard.cagr),
                     trend: dashboard.netWorthTrend
                 )
                 .widgetURL(dashboard.assetsURL)
@@ -98,6 +100,7 @@ struct MetricWidgetView: View {
     private enum CAGRFallbackSlot {
         case primary
         case secondary
+        case allTime
     }
 
     private func cagrFallback(_ slot: CAGRFallbackSlot, from cagr: KuberaCAGR?) -> FinanceFallbackMetric? {
@@ -110,7 +113,9 @@ struct MetricWidgetView: View {
         case .primary:
             candidates = [("QTD", cagr.qtdNetWorth), ("YTD", cagr.ytdNetWorth)]
         case .secondary:
-            candidates = [("1Y", cagr.yearlyNetWorth), ("All", cagr.allTimeNetWorth)]
+            candidates = [("1Y", cagr.yearlyNetWorth)]
+        case .allTime:
+            candidates = [("All time", cagr.allTimeNetWorth)]
         }
 
         for (label, value) in candidates {
@@ -212,6 +217,7 @@ struct AssetSectionTableWidgetView: View {
                         valueText: totalText,
                         dayChange: sectionCurrencyCode == nil ? nil : dashboard.tableSection.dayChange,
                         monthChange: sectionCurrencyCode == nil ? nil : dashboard.tableSection.monthChange,
+                        allTimeChange: sectionCurrencyCode == nil ? nil : dashboard.tableSection.allTimeChange,
                         trend: sectionCurrencyCode == nil ? [] : dashboard.tableSection.trend
                     )
                 }
@@ -230,8 +236,10 @@ struct FinanceCardView: View {
     var valueText: String? = nil
     let dayChange: KuberaValueChange?
     let monthChange: KuberaValueChange?
+    let allTimeChange: KuberaValueChange?
     var dayFallback: FinanceFallbackMetric? = nil
     var monthFallback: FinanceFallbackMetric? = nil
+    var allTimeFallback: FinanceFallbackMetric? = nil
     let trend: [KuberaTrendPoint]
 
     var body: some View {
@@ -264,6 +272,10 @@ struct FinanceCardView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     FinanceChangeLine(label: dayChange == nil ? dayFallback?.label ?? "Today" : "Today", change: dayChange, fallback: dayFallback, currencyCode: currencyCode)
                     FinanceChangeLine(label: monthChange == nil ? monthFallback?.label ?? "Month" : "Month", change: monthChange, fallback: monthFallback, currencyCode: currencyCode)
+                    // Unlike day and month, an all-time figure never arrives later from local snapshots, so the row is left out when there is nothing to show.
+                    if allTimeChange != nil || allTimeFallback != nil {
+                        FinanceChangeLine(label: "All time", change: allTimeChange, fallback: allTimeFallback, currencyCode: currencyCode)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 

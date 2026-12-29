@@ -43,11 +43,11 @@ struct KuberaProvider: TimelineProvider {
         }
     }
 
-    static func loadEntry(sectionName: String? = nil) async -> KuberaEntry {
+    static func loadEntry(sectionName: String? = nil, includeSectionHistory: Bool = false) async -> KuberaEntry {
         do {
             let credentials = try KuberaCredentials.fromRuntimeSettings()
             let service = KuberaPortfolioService(credentials: credentials)
-            let dashboard = try await service.dashboard(sectionName: sectionName)
+            let dashboard = try await service.dashboard(sectionName: sectionName, includeSectionHistory: includeSectionHistory)
             KuberaWidgetDiagnostics.log("loadEntry loaded \(dashboard.portfolioName)")
             return KuberaEntry(date: Date(), state: .loaded(dashboard))
         } catch {
@@ -77,7 +77,7 @@ struct KuberaSectionProvider: AppIntentTimelineProvider {
     func snapshot(for configuration: KuberaSectionWidgetConfiguration, in context: Context) async -> KuberaEntry {
         let sectionName = Self.requestedSectionName(from: configuration)
         KuberaWidgetDiagnostics.log("section snapshot begin: \(sectionName.isEmpty ? "largest" : sectionName)")
-        let entry = await KuberaProvider.loadEntry(sectionName: sectionName)
+        let entry = await KuberaProvider.loadEntry(sectionName: sectionName, includeSectionHistory: true)
         KuberaWidgetDiagnostics.log("section snapshot complete: \(entry.state.diagnosticLabel)")
         return entry
     }
@@ -85,7 +85,7 @@ struct KuberaSectionProvider: AppIntentTimelineProvider {
     func timeline(for configuration: KuberaSectionWidgetConfiguration, in context: Context) async -> Timeline<KuberaEntry> {
         let sectionName = Self.requestedSectionName(from: configuration)
         KuberaWidgetDiagnostics.log("section timeline begin: \(sectionName.isEmpty ? "largest" : sectionName)")
-        let entry = await KuberaProvider.loadEntry(sectionName: sectionName)
+        let entry = await KuberaProvider.loadEntry(sectionName: sectionName, includeSectionHistory: true)
         let refreshMinutes = KuberaProvider.refreshMinutes()
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: refreshMinutes, to: Date()) ?? Date().addingTimeInterval(TimeInterval(refreshMinutes * 60))
         KuberaWidgetDiagnostics.log("section timeline complete: \(entry.state.diagnosticLabel), refreshMinutes=\(refreshMinutes)")
@@ -120,6 +120,7 @@ extension KuberaDashboard {
         investable: 856_200,
         oneDayNetWorthChange: KuberaValueChange(current: 1_247_500, baseline: 1_241_200, baselineDate: Date().addingTimeInterval(-86_400)),
         oneMonthNetWorthChange: KuberaValueChange(current: 1_247_500, baseline: 1_205_000, baselineDate: Date().addingTimeInterval(-30 * 86_400)),
+        allTimeNetWorthChange: KuberaValueChange(current: 1_247_500, baseline: 912_000, baselineDate: Date().addingTimeInterval(-3 * 365 * 86_400)),
         oneDayInvestableChange: KuberaValueChange(current: 856_200, baseline: 852_000, baselineDate: Date().addingTimeInterval(-86_400)),
         allocation: [
             KuberaAllocationSlice(name: "Stocks", percent: 62),
@@ -138,6 +139,7 @@ extension KuberaDashboard {
             totalCurrencyCode: "USD",
             dayChange: KuberaValueChange(current: 608_500, baseline: 604_900, baselineDate: Date().addingTimeInterval(-86_400)),
             monthChange: KuberaValueChange(current: 608_500, baseline: 586_000, baselineDate: Date().addingTimeInterval(-30 * 86_400)),
+            allTimeChange: KuberaValueChange(current: 608_500, baseline: 471_300, baselineDate: .distantPast),
             trend: [
                 KuberaTrendPoint(date: Date().addingTimeInterval(-30 * 86_400), value: 586_000),
                 KuberaTrendPoint(date: Date().addingTimeInterval(-21 * 86_400), value: 594_200),

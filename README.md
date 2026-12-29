@@ -4,14 +4,16 @@ Native macOS WidgetKit widgets for a Kubera portfolio.
 
 ## Widgets
 
-- Net Worth: Yahoo-style small/medium card with total net worth, local day/month deltas when available, API-backed CAGR fallback rows, and a sparkline.
+- Net Worth: Yahoo-style small/medium card with total net worth, local day/month deltas when available, an all-time change, API-backed CAGR fallback rows, and a sparkline.
 - Investable: small widget using Kubera's `investable` portfolio total.
 - Assets: small widget with total assets.
 - Changes: small widget with one-day and one-month net worth movement.
 - Summary: medium widget with net worth, investable, assets, and recent changes.
 - Asset Section: configurable small/medium card or large table showing a Kubera section with values and changes.
 
-Exact day and month changes are calculated from local widget snapshots. The first day/month run can show a pending baseline until the widget has enough local history. The Net Worth card falls back to Kubera API `cagr` values when exact local baselines are not available.
+Net worth day and month changes use Kubera's own net worth series (`/portfolio/{id}/history`), fetched alongside the portfolio: the day change is measured from the previous day's close and the month change from the close 30 days back. Asset Section widgets do the same per asset with `/item/{id}/history`, one request per asset in the section on each refresh. Kubera reports that series in the portfolio currency, so for an asset held in another currency each day's value is converted back at that day's rate, which is read from a cash-like holding in the same currency (one whose quantity is its amount). When an asset's history cannot be loaded, or a foreign currency has no such holding, the section falls back to local widget snapshots and can show a pending baseline until the widget has enough local history. The Net Worth card falls back to local snapshots, then to Kubera API `cagr` values, when the history series is not available.
+
+The all-time row does not depend on local history. On the Net Worth card it is the change since the portfolio start date, read from the `portfolioChart` series in the portfolio response, with the all-time CAGR as a fallback. On the Asset Section card it is the gain over cost basis for the assets that have one. That row is left out when no asset in the section has a cost, or when Kubera reports a cost in a different currency than the asset's value, because the API has no exchange rate to convert it.
 
 ## Setup
 
